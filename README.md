@@ -4,7 +4,7 @@ Calci 是 iPhone 上的语音键盘。在支持第三方键盘的输入框中切
 
 ## 使用
 
-1. 用 Xcode 打开 `KeyboardDictationDemo.xcodeproj`，为应用和键盘扩展配置开发签名，安装到 iPhone。
+1. 在项目目录运行 `pod install`，用 Xcode 打开 `KeyboardDictationDemo.xcworkspace`，为应用和键盘扩展配置开发签名，安装到 iPhone。
 2. 打开 Calci，允许使用麦克风，选择 OpenAI 或豆包，填入对应的 API 密钥并保存。应用和键盘扩展通过 iOS 钥匙串共享密钥。
 3. 在系统键盘设置中添加 Calci 并允许完全访问，回到输入框切换键盘即可使用。
 

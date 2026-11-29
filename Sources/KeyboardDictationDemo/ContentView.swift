@@ -6,6 +6,9 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var inkModels = HandwritingModelSetup()
+    @FocusState private var trialFocused: Bool
+    @State private var focusedForSetup = false
     @State private var microphone = AVAudioApplication.shared.recordPermission
     @State private var text = ""
     @State private var key = ""
@@ -33,6 +36,44 @@ struct ContentView: View {
                 Button("打开设置", action: openSettings)
             } header: {
                 stepTitle("2. 添加键盘")
+            }
+
+            Section {
+                LabeledContent("中文") {
+                    Text(inkModels.chineseProgress, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit()
+                }
+                LabeledContent("英文") {
+                    Text(inkModels.englishProgress, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit()
+                }
+                if let hint = inkModels.connectionHint {
+                    if trialFocused {
+                        Text(hint).font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Button("打开键盘", action: focusForSetup)
+                    }
+                }
+                if inkModels.needsRetry {
+                    Button("重试") {
+                        inkModels.retry()
+                        focusForSetup()
+                    }
+                    .disabled(!inkModels.canRetry)
+                }
+            } header: {
+                stepTitle("手写模型")
+            }
+
+            Section {
+                TextField("听写结果会出现在这里", text: $text, axis: .vertical)
+                    .lineLimit(2...5)
+                    .focused($trialFocused)
+                    .simultaneousGesture(TapGesture().onEnded { focusedForSetup = false })
+            } header: {
+                stepTitle("3. 试一句")
+            } footer: {
+                Text("切到 Calci，按住圆键说话，松手结束。")
             }
 
             Section {
@@ -71,22 +112,36 @@ struct ContentView: View {
                 }
                 if keyError { Text("密钥未更新，请重试。") }
             } header: { stepTitle("转写") }
-
-            Section {
-                TextField("听写结果会出现在这里", text: $text, axis: .vertical)
-                    .lineLimit(2...5)
-            } header: {
-                stepTitle("3. 试一句")
-            } footer: {
-                Text("切到 Calci，按住圆键说话，松手结束。")
-            }
         }
         .navigationTitle("Calci")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: scenePhase, initial: true) {
-            guard scenePhase == .active else { return }
+            guard scenePhase == .active else {
+                inkModels.stop()
+                return
+            }
             microphone = AVAudioApplication.shared.recordPermission
+            inkModels.prepare()
+            if !inkModels.isReady { focusForSetup() }
         }
+        .onChange(of: text) { focusedForSetup = false }
+        .onChange(of: trialFocused) {
+            if trialFocused && scenePhase == .active { inkModels.prepare() }
+            if !trialFocused { focusedForSetup = false }
+        }
+        .onChange(of: inkModels.isReady) {
+            if inkModels.isReady && focusedForSetup {
+                focusedForSetup = false
+                trialFocused = false
+            }
+        }
+        .onDisappear { inkModels.stop() }
+    }
+
+    private func focusForSetup() {
+        guard !trialFocused else { return }
+        focusedForSetup = true
+        trialFocused = true
     }
 
     private func layoutSelection(_ hand: KeyboardHand) -> Binding<Bool> {
@@ -126,6 +181,79 @@ struct ContentView: View {
         if let url = URL(string: UIApplication.openSettingsURLString) {
             UIApplication.shared.open(url)
         }
+    }
+
+}
+
+@MainActor
+final class HandwritingModelSetup: ObservableObject {
+    @Published private var status: InkSetupStatus?
+    @Published private(set) var connectionHint: String?
+
+    private var session: String?
+    private var heartbeat: Task<Void, Never>?
+    private var started: Double = 0
+
+    var chineseProgress: Double { status?.chinese == "ready" ? 1 : (status?.chineseProgress ?? 0) }
+    var englishProgress: Double { status?.english == "ready" ? 1 : (status?.englishProgress ?? 0) }
+    var isReady: Bool { status?.chinese == "ready" && status?.english == "ready" }
+    var needsRetry: Bool { !isReady }
+    var canRetry: Bool {
+        session == nil || connectionHint != nil || [status?.chinese, status?.english].contains {
+            $0 == "stalled" || $0?.hasPrefix("error:") == true
+        }
+    }
+
+    func prepare() {
+        guard session == nil else { return }
+        let id = UUID().uuidString
+        let cached = InkSetupLink.readStatus()
+        session = id
+        started = Date().timeIntervalSince1970
+        status = InkSetupStatus(session: id, chinese: cached?.chinese == "ready" ? "ready" : "waiting",
+                                english: cached?.english == "ready" ? "ready" : "waiting")
+        connectionHint = nil
+        InkSetupLink.postRequest(id, active: true)
+        heartbeat = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, self.session == id else { return }
+                self.tick(id)
+            }
+        }
+    }
+
+    func retry() {
+        stop()
+        prepare()
+    }
+
+    func stop() {
+        heartbeat?.cancel()
+        heartbeat = nil
+        if let session { InkSetupLink.postRequest(session, active: false) }
+        session = nil
+    }
+
+    private func tick(_ id: String) {
+        let now = Date().timeIntervalSince1970
+        if let received = InkSetupLink.readStatus(), received.session == id {
+            status = received
+            let terminal = [received.chinese, received.english].allSatisfy { $0 == "ready" || $0.hasPrefix("error") }
+            if terminal {
+                connectionHint = nil
+                stop()
+                return
+            }
+            connectionHint = now - received.updated > 6 ? "用地球键切到 Calci" : nil
+        } else if now - started > 3 {
+            if isReady {
+                stop()
+                return
+            }
+            connectionHint = "用地球键切到 Calci"
+        }
+        InkSetupLink.postRequest(id, active: true)
     }
 
 }

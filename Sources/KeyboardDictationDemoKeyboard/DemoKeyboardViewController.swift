@@ -1,6 +1,7 @@
 import zlib
 import AVFoundation
 import OSLog
+import ObjectiveC
 import Network
 #if SWIFT_PACKAGE
 import CalciCredentials
@@ -63,6 +64,13 @@ private func trace(_ message: String) {
     log.info("\(message, privacy: .public)")
 }
 
+private final class DictationButton: UIButton {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        super.point(inside: point, with: event)
+            && hypot(point.x - bounds.midX, point.y - bounds.midY) <= min(bounds.width, bounds.height) / 2
+    }
+}
+
 @objc(DemoKeyboardViewController)
 final class DemoKeyboardViewController: UIInputViewController {
     // Dimensions of the compact panel, excluding the iOS strip below it.
@@ -84,8 +92,19 @@ final class DemoKeyboardViewController: UIInputViewController {
     }
 
     private let capture = WebAudioCapture()
-    private let dictateButton = UIButton(type: .custom)
+    private let dictateButton = DictationButton(frame: .zero)
     private let meter = UIView()
+    private let handwriting = HandwritingCanvas()
+    private let handwritingTouchObserver = HandwritingTouchObserver()
+    private let handwritingChoices = UIStackView()
+    private var handwritingContext: InputContext?
+    private var handwritingTask: Task<Void, Never>?
+    private let inkRecognizer = HandwritingRecognizer()
+    private var setupSession: String?
+    private var setupTask: Task<Void, Never>?
+    private let setupNotification = "com.sheng.calci.ink-setup" as CFString
+    private var lastHandwritingLayout: String?
+    private var handwritingTouchNumber = 0
     private let gestureHint = UILabel()
     private var isDictationTouchDown = false
     private var holdOrigin = CGPoint.zero
@@ -156,7 +175,7 @@ final class DemoKeyboardViewController: UIInputViewController {
         super.viewDidLoad()
         hasDictationKey = true
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
-        trace("keyboard loaded build=\(version) diagnosticsSchema=3")
+        trace("keyboard loaded build=\(version) diagnosticsSchema=10")
         networkMonitor.pathUpdateHandler = { [weak self] path in
             let type: String
             if path.status != .satisfied { type = "unavailable" }
@@ -167,7 +186,14 @@ final class DemoKeyboardViewController: UIInputViewController {
             Task { @MainActor [weak self] in self?.networkType = type }
         }
         networkMonitor.start(queue: DispatchQueue(label: "calci.network-path"))
+        ModelDownloadSession.install()
         configureView()
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(),
+                                        { _, observer, _, _, _ in
+            guard let observer else { return }
+            let controller = Unmanaged<DemoKeyboardViewController>.fromOpaque(observer).takeUnretainedValue()
+            Task { @MainActor [weak controller] in controller?.checkModelSetupRequest() }
+        }, setupNotification, nil, .deliverImmediately)
         capture.onReady = { [weak self] in trace("web capture ready"); self?.render() }
         capture.onStage = { [weak self] stage, elapsed in
             guard let turn = self?.recording else { return }
@@ -193,6 +219,10 @@ final class DemoKeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        setupTask?.cancel()
+        setupTask = nil
+        setupSession = nil
+        clearHandwriting(reason: "keyboard-hidden")
         isDictationTouchDown = false
         stopRepeatingDelete()
         discardStandby()
@@ -209,17 +239,40 @@ final class DemoKeyboardViewController: UIInputViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        checkModelSetupRequest()
         prepareStandby()
+    }
+
+    private func checkModelSetupRequest() {
+        guard isViewLoaded, view.window != nil else { return }
+        let session = InkSetupLink.activeRequest()
+        guard session != setupSession else { return }
+        setupTask?.cancel()
+        setupSession = session
+        guard let session else { return }
+        setupTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            trace("handwriting settings setup started")
+            await self.inkRecognizer.prepareModels(session: session, fullAccess: self.hasFullAccess) {
+                trace("handwriting " + $0)
+            }
+        }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        if let handwritingContext, handwritingContext != currentContext {
+            clearHandwriting(reason: "input-changed")
+        }
         syncKeyboardAppearance()
         updateReturnButton()
     }
 
     deinit {
         MainActor.assumeIsolated {
+            CFNotificationCenterRemoveObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(),
+                                               CFNotificationName(setupNotification), nil)
+            setupTask?.cancel()
             stopRepeatingDelete()
             capture.tearDown()
         }
@@ -229,6 +282,7 @@ final class DemoKeyboardViewController: UIInputViewController {
 
     @objc private func beginDictationTouch() {
         guard recording == nil, !isDictationTouchDown else { return }
+        clearHandwriting(reason: "dictation-touch")
         touchStartedAt = ProcessInfo.processInfo.systemUptime
         isDictationTouchDown = true
         // A small pulse acknowledges the touch before any audio is captured.
@@ -766,6 +820,7 @@ final class DemoKeyboardViewController: UIInputViewController {
         deleteHold.minimumPressDuration = 0.4
         deleteButton.addGestureRecognizer(deleteHold)
 
+        setupHandwriting()
         for subview in [dictateButton, meter, gestureHint, nextKeyboardButton, returnButton, deleteButton] {
             subview.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(subview)
@@ -796,12 +851,172 @@ final class DemoKeyboardViewController: UIInputViewController {
             nextKeyboardButton.widthAnchor.constraint(equalToConstant: 44),
             nextKeyboardButton.heightAnchor.constraint(equalToConstant: Panel.actionHeight),
         ])
+        view.addSubview(handwritingChoices)
+        view.addSubview(handwriting)
+        NSLayoutConstraint.activate([
+            handwriting.topAnchor.constraint(equalTo: view.topAnchor),
+            handwriting.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            handwriting.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            handwriting.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            handwritingChoices.centerXAnchor.constraint(equalTo: dictateButton.centerXAnchor),
+            handwritingChoices.topAnchor.constraint(equalTo: view.topAnchor, constant: 5),
+            handwritingChoices.widthAnchor.constraint(equalToConstant: 200),
+            handwritingChoices.heightAnchor.constraint(equalToConstant: 44),
+        ])
         applyKeyboardHand()
+    }
+
+    private func setupHandwriting() {
+        handwriting.translatesAutoresizingMaskIntoConstraints = false
+        handwriting.backgroundColor = .clear
+        handwriting.isOpaque = false
+        handwriting.clipsToBounds = true
+        handwriting.isAccessibilityElement = false
+        handwritingChoices.translatesAutoresizingMaskIntoConstraints = false
+        handwritingChoices.distribution = .fillEqually
+        handwritingChoices.backgroundColor = .secondarySystemBackground
+        handwritingChoices.layer.cornerRadius = 8
+        handwritingChoices.clipsToBounds = true
+        handwritingChoices.isHidden = true
+        handwriting.acceptsStart = { [weak self] point in
+            guard let self else { return false }
+            return self.handwritingRejection(at: point) == nil
+        }
+        handwriting.candidateAt = { [weak self] point in
+            guard let self, !self.handwritingChoices.isHidden else { return nil }
+            let local = self.handwritingChoices.convert(point, from: self.handwriting)
+            return self.handwritingChoices.hitTest(local, with: nil) as? UIButton
+        }
+        handwriting.onBegin = { [weak self] _ in
+            guard let self else { return }
+            self.handwritingTask?.cancel()
+            self.handwritingChoices.isHidden = true
+            if self.handwritingContext == nil { self.handwritingContext = self.currentContext }
+            trace("handwriting stroke began touch=\(self.handwritingTouchNumber) stroke=\(self.handwriting.strokes.count + 1)")
+        }
+        handwriting.onFirstMovement = { [weak self] in
+            guard let self else { return }
+            trace("handwriting stroke moved touch=\(self.handwritingTouchNumber)")
+        }
+        handwriting.onEnd = { [weak self] in
+            guard let self else { return }
+            let points = self.handwriting.strokes.last?.count ?? 0
+            trace("handwriting stroke ended touch=\(self.handwritingTouchNumber) points=\(points)")
+            self.scheduleHandwritingRecognition(touch: self.handwritingTouchNumber)
+        }
+        handwriting.onCancel = { [weak self] in
+            guard let self else { return }
+            trace("handwriting stroke cancelled touch=\(self.handwritingTouchNumber)")
+            self.clearHandwriting(reason: "stroke-cancelled")
+        }
+
+        let observer = UITapGestureRecognizer(target: nil, action: nil)
+        handwritingTouchObserver.onTouch = { [weak self] touch in self?.logHandwritingTouch(touch) }
+        observer.delegate = handwritingTouchObserver
+        observer.delaysTouchesBegan = false
+        observer.delaysTouchesEnded = false
+        observer.cancelsTouchesInView = false
+        view.addGestureRecognizer(observer)
+    }
+
+    private func logHandwritingTouch(_ touch: UITouch) {
+        handwritingTouchNumber += 1
+        let point = touch.location(in: handwriting)
+        let target = touch.view.map { String(describing: type(of: $0)) } ?? "none"
+        let route = handwritingRejection(at: point) ?? "handwriting"
+        let side = writingOnLeft(at: point) ? "left" : "right"
+        let x = Int(point.x.rounded())
+        let y = Int(point.y.rounded())
+        trace("handwriting touch down touch=\(handwritingTouchNumber) layout=\(keyboardHand?.rawValue ?? "unknown") side=\(side) x=\(x) y=\(y) target=\(target) route=\(route)")
+    }
+
+    private func writingOnLeft(at point: CGPoint) -> Bool {
+        point.x < handwriting.convert(dictateButton.center, from: view).x
+    }
+
+    private func handwritingRejection(at point: CGPoint) -> String? {
+        guard handwriting.bounds.contains(point) else { return "outside-panel" }
+        let reserved = [("record-key", dictateButton as UIView), ("delete-key", deleteButton as UIView),
+                        ("return-key", returnButton as UIView), ("switch-key", nextKeyboardButton as UIView)]
+        for (name, control) in reserved where !control.isHidden {
+            let localPoint = control.convert(point, from: handwriting)
+            if control.point(inside: localPoint, with: nil) { return name }
+        }
+        guard !isDictationTouchDown, recording == nil, turns.isEmpty else { return "dictation-busy" }
+        return nil
+    }
+
+    private func scheduleHandwritingRecognition(touch: Int) {
+        handwritingTask?.cancel()
+        handwritingTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled else { return }
+            let strokes = self.handwriting.strokes
+            trace("handwriting recognition started touch=\(touch) strokes=\(strokes.count)")
+            let started = ProcessInfo.processInfo.systemUptime
+            let result = await self.inkRecognizer.recognize(strokes) { trace("handwriting " + $0) }
+            let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            guard !Task.isCancelled, self.handwritingContext == self.currentContext else {
+                trace("handwriting recognition discarded touch=\(touch) reason=\(Task.isCancelled ? "cancelled" : "input-changed") elapsedMs=\(elapsed)")
+                return
+            }
+            trace("handwriting recognized touch=\(touch) status=\(result.status) candidates=\(result.candidates.count) elapsedMs=\(elapsed)")
+            self.showHandwritingChoices(result.candidates, message: result.message)
+        }
+    }
+
+    private func showHandwritingChoices(_ candidates: [String], message: String) {
+        handwritingChoices.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        if candidates.isEmpty {
+            let label = UILabel()
+            label.text = message
+            label.font = .preferredFont(forTextStyle: .caption1)
+            label.textColor = .secondaryLabel
+            label.textAlignment = .center
+            handwritingChoices.addArrangedSubview(label)
+        }
+        for candidate in candidates {
+            let button = UIButton(type: .system)
+            button.setTitle(candidate, for: .normal)
+            button.tintColor = .label
+            button.titleLabel?.font = .preferredFont(forTextStyle: .title3)
+            button.titleLabel?.adjustsFontSizeToFitWidth = true
+            button.titleLabel?.minimumScaleFactor = 0.55
+            button.accessibilityLabel = candidate
+            button.addAction(UIAction { [weak self] _ in
+                guard let self, self.recording == nil, self.turns.isEmpty,
+                      self.handwritingContext == self.currentContext else {
+                    self?.clearHandwriting(reason: "candidate-context-changed")
+                    return
+                }
+                self.clearHandwriting()
+                self.textDocumentProxy.insertText(candidate)
+                trace("handwriting candidate inserted")
+            }, for: .touchUpInside)
+            handwritingChoices.addArrangedSubview(button)
+        }
+        let clear = UIButton(type: .system)
+        clear.setImage(UIImage(systemName: "xmark"), for: .normal)
+        clear.tintColor = .secondaryLabel
+        clear.accessibilityLabel = "清除手写笔迹"
+        clear.addAction(UIAction { [weak self] _ in self?.clearHandwriting(reason: "clear-key") }, for: .touchUpInside)
+        handwritingChoices.addArrangedSubview(clear)
+        handwritingChoices.isHidden = false
+    }
+
+    private func clearHandwriting(reason: String? = nil) {
+        if let reason, handwritingContext != nil { trace("handwriting cleared reason=\(reason)") }
+        handwritingTask?.cancel()
+        handwritingTask = nil
+        handwriting.clear()
+        handwritingContext = nil
+        handwritingChoices.isHidden = true
     }
 
     private func applyKeyboardHand() {
         let hand = KeyboardHand.read()
         guard hand != keyboardHand else { return }
+        clearHandwriting(reason: "layout-changed")
         keyboardHand = hand
         let safeArea = view.safeAreaLayoutGuide
         NSLayoutConstraint.deactivate(handConstraints)
@@ -843,6 +1058,12 @@ final class DemoKeyboardViewController: UIInputViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         waveFade.frame = meter.bounds
+        let frame = handwriting.bounds
+        let layout = "\(keyboardHand?.rawValue ?? "unknown") \(Int(frame.width))x\(Int(frame.height))"
+        if !frame.isEmpty, layout != lastHandwritingLayout {
+            lastHandwritingLayout = layout
+            trace("handwriting canvas ready layout=\(layout)")
+        }
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -862,10 +1083,13 @@ final class DemoKeyboardViewController: UIInputViewController {
     }
 
     private func refreshTheme() {
-        view.backgroundColor = .clear
+        view.backgroundColor = UIColor { traits in
+            UIColor(white: traits.userInterfaceStyle == .dark ? 0.2 : 0.87, alpha: 0.04)
+        }
         nextKeyboardButton.tintColor = .label
         deleteButton.tintColor = .label
         failureIcon.tintColor = .secondaryLabel
+        handwriting.setNeedsDisplay()
         wave.strokeColor = UIColor.secondaryLabel.resolvedColor(with: traitCollection).cgColor
         updateReturnButton()
         updateFeedback()
@@ -1082,5 +1306,28 @@ private enum DoubaoWire {
             }
             throw URLError(.cannotDecodeContentData)
         }
+    }
+}
+
+private enum ModelDownloadSession {
+    static let installOnce: Void = {
+        guard let factory = class_getClassMethod(URLSessionConfiguration.self, #selector(URLSessionConfiguration.background(withIdentifier:))),
+              let replacement = class_getClassMethod(URLSessionConfiguration.self, #selector(URLSessionConfiguration.calciModelSession(identifier:))) else { return }
+        method_exchangeImplementations(factory, replacement)
+    }()
+
+    static func install() { _ = installOnce }
+}
+
+extension URLSessionConfiguration {
+    @objc(calci_modelSessionWithIdentifier:)
+    fileprivate dynamic class func calciModelSession(identifier: String) -> URLSessionConfiguration {
+        if let bundle = Bundle.main.bundleIdentifier,
+           identifier.hasPrefix(bundle + ".com.google.mlkit.mdd."),
+           identifier.contains(".com.google.mlkit.vision.digitalinkrecognition.") {
+            DiagnosticLog.shared.append("handwriting model session foreground")
+            return .ephemeral
+        }
+        return calciModelSession(identifier: identifier)
     }
 }
