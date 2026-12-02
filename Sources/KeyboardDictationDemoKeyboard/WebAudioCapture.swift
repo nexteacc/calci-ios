@@ -174,7 +174,7 @@ final class WebAudioCapture: NSObject {
         const step = context.sampleRate / targetRate;
         let position = 0, sum = 0, count = 0, signalLogged = false;
         processor.onaudioprocess = event => {
-          if (stopping) return;
+          if (stopping || track.muted || track.readyState !== 'live') return;
           const input = event.inputBuffer.getChannelData(0);
           const output = new Int16Array(Math.ceil(input.length / step) + 1);
           let written = 0, energy = 0;

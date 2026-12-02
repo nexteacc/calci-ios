@@ -165,7 +165,6 @@ final class DemoKeyboardViewController: UIInputViewController {
     }
 
     private var expectedContext: InputContext?
-    private var capturedBytes = 0
 
     private let networkMonitor = NWPathMonitor()
     private var networkType = "unknown"
@@ -175,7 +174,7 @@ final class DemoKeyboardViewController: UIInputViewController {
         super.viewDidLoad()
         hasDictationKey = true
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
-        trace("keyboard loaded build=\(version) diagnosticsSchema=10")
+        trace("keyboard loaded build=\(version) diagnosticsSchema=11")
         networkMonitor.pathUpdateHandler = { [weak self] path in
             let type: String
             if path.status != .satisfied { type = "unavailable" }
@@ -201,11 +200,16 @@ final class DemoKeyboardViewController: UIInputViewController {
         }
         capture.onAudio = { [weak self] data, bands in
             guard let self, let turn = self.recording else { return }
-            if self.capturedBytes == 0 { trace("turn=\(turn.id) first captured frame bytes=\(data.count)") }
+            let firstFrame = turn.capturedBytes == 0
             turn.capturedBytes += data.count
-            self.capturedBytes += data.count
             turn.audio.yield(data)
+            if firstFrame {
+                trace("turn=\(turn.id) first captured frame bytes=\(data.count)")
+                self.pressFeedback.impactOccurred()
+                self.releaseFeedback.prepare()
+            }
             self.updateMeter(bands)
+            if firstFrame { self.updateFeedback() }
         }
         capture.onEnded = { [weak self] reason in
             trace("capture ended: \(reason)")
@@ -285,37 +289,22 @@ final class DemoKeyboardViewController: UIInputViewController {
         clearHandwriting(reason: "dictation-touch")
         touchStartedAt = ProcessInfo.processInfo.systemUptime
         isDictationTouchDown = true
-        // A small pulse acknowledges the touch before any audio is captured.
-        drawMeter([4, 8, 20, 39, 56, 46, 28, 18, 10, 6, 4, 2])
-        if !UIAccessibility.isReduceMotionEnabled {
-            let pulse = CABasicAnimation(keyPath: "transform.scale.y")
-            pulse.fromValue = 0.35
-            pulse.toValue = 1
-            pulse.duration = 0.14
-            pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            wave.add(pulse, forKey: "touchPulse")
-        }
+        pressFeedback.prepare()
     }
 
     @objc private func endDictationTouch() {
         isDictationTouchDown = false
-        updateMeterVisibility()
     }
 
     @objc private func holdToDictate(_ gesture: UILongPressGestureRecognizer) {
         switch gesture.state {
         case .began:
             isDictationTouchDown = false
-            defer { updateMeterVisibility() }
             stopRepeatingDelete()
             holdOrigin = gesture.location(in: view)
             trace("hold began ready=\(capture.isReady) capturing=\(capture.isCapturing) pending=\(turns.count)")
             guard capture.isReady, !capture.isCapturing, recording == nil else { return }
             startDictation()
-            if capture.isCapturing {
-                pressFeedback.impactOccurred()
-                releaseFeedback.prepare()
-            }
         case .changed:
             guard recording != nil else { return }
             // Sideways movement and small shifts are normal while holding.
@@ -410,7 +399,6 @@ final class DemoKeyboardViewController: UIInputViewController {
         }
         failureClear?.cancel()
         failureMessage = nil
-        capturedBytes = 0
         let preflight = standbyState
         let age = Int((ProcessInfo.processInfo.systemUptime - standbySince) * 1000)
         standbyState = "consumed"
@@ -429,6 +417,8 @@ final class DemoKeyboardViewController: UIInputViewController {
         updateFeedback()
         turns.append(turn)
         let document = textDocumentProxy.documentIdentifier
+        trace("turn=\(turn.id) capture requested sampleRate=\(doubao ? 16000 : 24000)")
+        capture.start(rate: doubao ? 16000 : 24000)
         turn.task = Task { [weak self] in
             defer { connection.close() }
             await withTaskCancellationHandler {
@@ -507,8 +497,6 @@ final class DemoKeyboardViewController: UIInputViewController {
                 connection.close()
             }
         }
-        trace("turn=\(turn.id) capture requested sampleRate=\(doubao ? 16000 : 24000)")
-        capture.start(rate: doubao ? 16000 : 24000)
     }
 
     nonisolated private static func sendAudio(_ frames: AsyncStream<Data>, over socket: URLSessionWebSocketTask, turnID: String, doubao: Bool) async throws {
@@ -553,10 +541,10 @@ final class DemoKeyboardViewController: UIInputViewController {
     private func stopDictation() {
         guard let turn = recording else { return }
         turn.released = true
-        trace("turn=\(turn.id) hold released capturedBytes=\(capturedBytes)")
+        trace("turn=\(turn.id) hold released capturedBytes=\(turn.capturedBytes)")
         recording = nil
         capture.stop()
-        guard capturedBytes >= (turn.connection?.doubao == true ? 3200 : 4800) else {
+        guard turn.capturedBytes >= (turn.connection?.doubao == true ? 3200 : 4800) else {
             trace("capture shorter than 100ms")
             finish(turn, reason: .releasedTooShort)
             return
@@ -1097,7 +1085,6 @@ final class DemoKeyboardViewController: UIInputViewController {
 
     private func updateMeter(_ bands: [UInt8]) {
         guard recording != nil, bands.count == 12 else { return }
-        wave.removeAnimation(forKey: "touchPulse")
         drawMeter(bands)
     }
 
@@ -1134,8 +1121,7 @@ final class DemoKeyboardViewController: UIInputViewController {
     }
 
     private func updateMeterVisibility() {
-        wave.isHidden = !isDictationTouchDown && recording == nil
-        if wave.isHidden { wave.removeAllAnimations() }
+        wave.isHidden = (recording?.capturedBytes ?? 0) == 0
     }
 
     private func updateFeedback() {
@@ -1146,7 +1132,11 @@ final class DemoKeyboardViewController: UIInputViewController {
         spinner.color = .white
         if waiting { spinner.startAnimating() } else { spinner.stopAnimating() }
         failureIcon.isHidden = recording != nil || waiting || failureMessage == nil
-        dictateButton.accessibilityValue = recording != nil ? "录音中，上滑取消" : waiting ? "正在转写" : failureMessage
+        if let recording {
+            dictateButton.accessibilityValue = recording.capturedBytes > 0 ? "录音中，上滑取消" : "麦克风启动中"
+        } else {
+            dictateButton.accessibilityValue = waiting ? "正在转写" : failureMessage
+        }
     }
 
     private func render() {
