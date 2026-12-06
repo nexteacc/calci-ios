@@ -1,4 +1,3 @@
-import zlib
 import AVFoundation
 import OSLog
 import ObjectiveC
@@ -19,11 +18,11 @@ private final class DiagnosticLog: @unchecked Sendable {
     private var file: FileHandle?
 
     func append(_ message: String) {
-        let timestamp = Date().formatted(.iso8601.time(includingFractionalSeconds: true))
-        let uptimeMs = Int(ProcessInfo.processInfo.systemUptime * 1000)
-        let line = Data("\(timestamp) uptimeMs=\(uptimeMs) \(message)\n".utf8)
         let now = Date()
+        let uptimeMs = Int(ProcessInfo.processInfo.systemUptime * 1000)
         queue.async {
+            let timestamp = now.formatted(.iso8601.time(includingFractionalSeconds: true))
+            let line = Data("\(timestamp) uptimeMs=\(uptimeMs) \(message)\n".utf8)
             do {
                 let date = now.formatted(.iso8601.year().month().day().dateSeparator(.dash))
                 if self.day != date || self.file == nil {
@@ -71,11 +70,17 @@ private final class DictationButton: UIButton {
     }
 }
 
+private final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
+    var enableInputClicksWhenVisible: Bool { true }
+}
+
 @objc(DemoKeyboardViewController)
 final class DemoKeyboardViewController: UIInputViewController {
     // Dimensions of the compact panel, excluding the iOS strip below it.
     private enum Panel {
         static let height: CGFloat = 176
+        static let englishHeight: CGFloat = 216
+        static let compactEnglishHeight: CGFloat = 192
         static let sideInset: CGFloat = 12
         static let voiceDiameter: CGFloat = 82
         static let meterSize = CGSize(width: 76, height: 24)
@@ -83,6 +88,9 @@ final class DemoKeyboardViewController: UIInputViewController {
         static let actionWidth: CGFloat = 96
         static let deleteWidth: CGFloat = 48
         static let keyCornerRadius: CGFloat = 8
+        static let background = UIColor { traits in
+            UIColor(white: traits.userInterfaceStyle == .dark ? 0.2 : 0.87, alpha: 0.04)
+        }
         static let voiceColor = UIColor { traits in
             traits.userInterfaceStyle == .dark
                 ? UIColor(white: 0.25, alpha: 1)
@@ -92,6 +100,11 @@ final class DemoKeyboardViewController: UIInputViewController {
     }
 
     private let capture = WebAudioCapture()
+    private let dictationPanel = UIView()
+    private let englishPanel = EnglishKeyboardView(frame: .zero)
+    private let modeButton = UIButton(type: .system)
+    private var showsEnglish = false
+    private lazy var panelHeight = view.heightAnchor.constraint(equalToConstant: Panel.height)
     private let dictateButton = DictationButton(frame: .zero)
     private let meter = UIView()
     private let handwriting = HandwritingCanvas()
@@ -108,7 +121,6 @@ final class DemoKeyboardViewController: UIInputViewController {
     private let gestureHint = UILabel()
     private var isDictationTouchDown = false
     private var holdOrigin = CGPoint.zero
-    private var recordingDocument: UUID?
     private var deletingFromHold = false
     private let wave = CAShapeLayer()
     private let waveFade = CAGradientLayer()
@@ -116,6 +128,7 @@ final class DemoKeyboardViewController: UIInputViewController {
     private let failureIcon = UIImageView(image: UIImage(systemName: "exclamationmark.circle"))
     private var failureClear: Task<Void, Never>?
     private var failureMessage: String?
+    private let keyTapFeedback = UISelectionFeedbackGenerator()
     private let pressFeedback = UIImpactFeedbackGenerator(style: .medium)
     private let releaseFeedback = UIImpactFeedbackGenerator(style: .light)
     private let nextKeyboardButton = UIButton(type: .system)
@@ -124,11 +137,12 @@ final class DemoKeyboardViewController: UIInputViewController {
     private var keyboardHand: KeyboardHand?
     private var handConstraints: [NSLayoutConstraint] = []
     private var clearTextTask: Task<Void, Never>?
+    private var cursorDocument: UUID?
 
     private enum EndReason: String {
         case finalized, releasedTooShort, swipeCancelled, gestureCancelled
-        case keyboardDisappeared, documentChanged, inputChanged
-        case microphoneInterrupted, serviceError, connectionError, timedOut, receiveEnded
+        case keyboardDisappeared, documentChanged, inputChanged, manualEdit
+        case microphoneInterrupted, uploadBackpressure, serviceError, connectionError, timedOut, receiveEnded
     }
 
     private final class Turn {
@@ -142,6 +156,16 @@ final class DemoKeyboardViewController: UIInputViewController {
         var connection: PreparedConnection?
         var text = ""
         var done = false
+        func complete() {
+            done = true
+            connection?.close()
+            connection = nil
+            task?.cancel()
+            task = nil
+            timeout?.cancel()
+            timeout = nil
+            audio.finish()
+        }
         init(_ audio: AsyncStream<Data>.Continuation) { self.audio = audio }
     }
     private var turns: [Turn] = []
@@ -169,6 +193,10 @@ final class DemoKeyboardViewController: UIInputViewController {
     private let networkMonitor = NWPathMonitor()
     private var networkType = "unknown"
     private var touchStartedAt: TimeInterval?
+
+    override func loadView() {
+        inputView = KeyboardInputView(frame: .zero, inputViewStyle: .default)
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -202,7 +230,11 @@ final class DemoKeyboardViewController: UIInputViewController {
             guard let self, let turn = self.recording else { return }
             let firstFrame = turn.capturedBytes == 0
             turn.capturedBytes += data.count
-            turn.audio.yield(data)
+            if case .dropped = turn.audio.yield(data) {
+                self.showFailure("音频上传滞后")
+                self.finish(turn, reason: .uploadBackpressure)
+                return
+            }
             if firstFrame {
                 trace("turn=\(turn.id) first captured frame bytes=\(data.count)")
                 self.pressFeedback.impactOccurred()
@@ -223,6 +255,7 @@ final class DemoKeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        englishPanel.endInteraction()
         setupTask?.cancel()
         setupTask = nil
         setupSession = nil
@@ -236,9 +269,10 @@ final class DemoKeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        keyTapFeedback.prepare()
         applyKeyboardHand()
         syncKeyboardAppearance()
-        updateReturnButton()
+        render()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -265,6 +299,9 @@ final class DemoKeyboardViewController: UIInputViewController {
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        if let cursorDocument, cursorDocument != textDocumentProxy.documentIdentifier {
+            englishPanel.endInteraction()
+        }
         if let handwritingContext, handwritingContext != currentContext {
             clearHandwriting(reason: "input-changed")
         }
@@ -276,6 +313,9 @@ final class DemoKeyboardViewController: UIInputViewController {
         MainActor.assumeIsolated {
             CFNotificationCenterRemoveObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(),
                                                CFNotificationName(setupNotification), nil)
+            networkMonitor.cancel()
+            turns.forEach { $0.complete() }
+            discardStandby()
             setupTask?.cancel()
             stopRepeatingDelete()
             capture.tearDown()
@@ -285,7 +325,7 @@ final class DemoKeyboardViewController: UIInputViewController {
     // MARK: - Dictation
 
     @objc private func beginDictationTouch() {
-        guard recording == nil, !isDictationTouchDown else { return }
+        guard !showsEnglish, recording == nil, !isDictationTouchDown else { return }
         clearHandwriting(reason: "dictation-touch")
         touchStartedAt = ProcessInfo.processInfo.systemUptime
         isDictationTouchDown = true
@@ -297,6 +337,7 @@ final class DemoKeyboardViewController: UIInputViewController {
     }
 
     @objc private func holdToDictate(_ gesture: UILongPressGestureRecognizer) {
+        guard !showsEnglish else { return }
         switch gesture.state {
         case .began:
             isDictationTouchDown = false
@@ -332,8 +373,7 @@ final class DemoKeyboardViewController: UIInputViewController {
         // Only the first turn can have inserted a partial result. Never delete
         // text after the user moved the cursor or switched to another document.
         if turns.first === turn {
-            guard recordingDocument == textDocumentProxy.documentIdentifier,
-                  currentContext == expectedContext else {
+            guard currentContext == expectedContext else {
                 finishRecognition(reason: currentContext.document == expectedContext?.document ? .inputChanged : .documentChanged)
                 return
             }
@@ -357,6 +397,7 @@ final class DemoKeyboardViewController: UIInputViewController {
     }
 
     private func prepareStandby() {
+        guard !showsEnglish else { return }
         let provider = APIKeyStore.read("Calci.Provider") ?? "OpenAI"
         guard provider == "OpenAI", standby == nil, hasFullAccess, AVAudioApplication.shared.recordPermission == .granted,
               let key = APIKeyStore.read(), !key.isEmpty else { return }
@@ -405,14 +446,13 @@ final class DemoKeyboardViewController: UIInputViewController {
         let connection = standby ?? PreparedConnection(key: key, doubao: doubao)
         standby = nil
         idleTimeout?.cancel()
-        let (frames, continuation) = AsyncStream<Data>.makeStream()
+        let (frames, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(4096))
         let turn = Turn(continuation)
         if turns.isEmpty { expectedContext = currentContext }
         turn.connection = connection
         let touchLeadMs = touchStartedAt.map { Int((ProcessInfo.processInfo.systemUptime - $0) * 1000) }
         touchStartedAt = nil
         trace("turn=\(turn.id) connection=\(connection.id) hold accepted provider=\(provider) standby=\(preflight) msSinceStandbyStart=\(age) touchLeadMs=\(touchLeadMs.map(String.init) ?? "na") network=\(networkType)")
-        recordingDocument = textDocumentProxy.documentIdentifier
         recording = turn
         updateFeedback()
         turns.append(turn)
@@ -420,82 +460,83 @@ final class DemoKeyboardViewController: UIInputViewController {
         trace("turn=\(turn.id) capture requested sampleRate=\(doubao ? 16000 : 24000)")
         capture.start(rate: doubao ? 16000 : 24000)
         turn.task = Task { [weak self] in
-            defer { connection.close() }
-            await withTaskCancellationHandler {
-                var outcome: EndReason = .receiveEnded
-                var sender: Task<Void, Error>?
-                defer { sender?.cancel() }
+            defer { turn.connection?.close() }
+            var outcome: EndReason = .receiveEnded
+            var sender: Task<Void, Error>?
+            defer { sender?.cancel() }
+            do {
                 do {
-                    do {
-                        try await connection.ready.value
-                    } catch {
-                        try Task.checkCancellation()
-                        let e = error as NSError
-                        let retryable = [NSURLErrorSecureConnectionFailed, NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost]
-                        guard e.domain == NSURLErrorDomain, retryable.contains(e.code) else { throw error }
-                        connection.close()
-                        try await Task.sleep(for: .milliseconds(200))
-                        let retry = PreparedConnection(key: key, doubao: doubao)
-                        turn.connection = retry
-                        trace("turn=\(turn.id) retry connection=\(retry.id)")
-                        try await retry.ready.value
-                    }
-                    guard let socket = turn.connection?.socket else { throw CancellationError() }
-                    try Task.checkCancellation()
-                    trace("turn=\(turn.id) sender ready")
-                    sender = Task { try await Self.sendAudio(frames, over: socket, turnID: String(turn.id), doubao: doubao) }
-                    while !Task.isCancelled {
-                        let message = try await socket.receive()
-                        let event: TranscriptionEvent
-                        if doubao {
-                            guard case let .data(frame) = message else { throw URLError(.cannotParseResponse) }
-                            event = try DoubaoWire.decode(frame)
-                        } else {
-                            guard case let .string(payload) = message else { continue }
-                            event = try JSONDecoder().decode(TranscriptionEvent.self, from: Data(payload.utf8))
-                        }
-                        guard let self, !Task.isCancelled, !turn.done else { break }
-                        guard self.textDocumentProxy.documentIdentifier == document else { self.finishRecognition(reason: .documentChanged); break }
-                        guard self.currentContext == self.expectedContext else {
-                            trace("input position changed")
-                            self.finishRecognition(reason: .inputChanged)
-                            break
-                        }
-                        switch event.type {
-                        case "snapshot":
-                            if let text = event.transcript {
-                                if turn.text.isEmpty && !text.isEmpty { trace("turn=\(turn.id) first delta") }
-                                turn.text = text
-                                self.flushTurns()
-                            }
-                        case "conversation.item.input_audio_transcription.delta":
-                            if let delta = event.delta { if turn.text.isEmpty { trace("turn=\(turn.id) first delta") }; turn.text += delta; self.flushTurns() }
-                        case "conversation.item.input_audio_transcription.completed":
-                            outcome = .finalized
-                            trace("turn=\(turn.id) final received")
-                            if let final = event.transcript { turn.text = final; self.flushTurns() }
-                        case "error", "conversation.item.input_audio_transcription.failed":
-                            self.showFailure("转写失败")
-                            outcome = .serviceError
-                            trace("turn=\(turn.id) service error provider=\(provider) code=\(event.error?.code ?? "unknown")")
-                        default: continue
-                        }
-                        if ["conversation.item.input_audio_transcription.completed", "conversation.item.input_audio_transcription.failed", "error"].contains(event.type) { break }
-                    }
+                    try await connection.ready.value
                 } catch {
-                    if !Task.isCancelled {
-                        let failure = error as NSError
-                        outcome = failure.domain == "DoubaoASR" ? .serviceError : .connectionError
-                        self?.showFailure(outcome == .serviceError ? "转写失败" : "连接失败")
-                        trace("turn=\(turn.id) connection error domain=\(failure.domain) code=\(failure.code) description=\(failure.localizedDescription)")
+                    try Task.checkCancellation()
+                    let e = error as NSError
+                    let retryable = [NSURLErrorSecureConnectionFailed, NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost]
+                    guard e.domain == NSURLErrorDomain, retryable.contains(e.code) else { throw error }
+                    connection.close()
+                    try await Task.sleep(for: .milliseconds(200))
+                    let retry = PreparedConnection(key: key, doubao: doubao)
+                    turn.connection = retry
+                    trace("turn=\(turn.id) retry connection=\(retry.id)")
+                    try await retry.ready.value
+                }
+                guard let socket = turn.connection?.socket else { throw CancellationError() }
+                try Task.checkCancellation()
+                trace("turn=\(turn.id) sender ready")
+                sender = Task { try await Self.sendAudio(frames, over: socket, turnID: String(turn.id), doubao: doubao) }
+                receive: while !Task.isCancelled {
+                    let message = try await socket.receive()
+                    let event: TranscriptionEvent
+                    if doubao {
+                        guard case let .data(frame) = message else { throw URLError(.cannotParseResponse) }
+                        event = try DoubaoWire.decode(frame)
+                    } else {
+                        guard case let .string(payload) = message else { continue }
+                        event = try JSONDecoder().decode(TranscriptionEvent.self, from: Data(payload.utf8))
+                    }
+                    guard let self, !Task.isCancelled, !turn.done else { break }
+                    guard self.textDocumentProxy.documentIdentifier == document else { self.finishRecognition(reason: .documentChanged); break }
+                    guard self.currentContext == self.expectedContext else {
+                        trace("input position changed")
+                        self.finishRecognition(reason: .inputChanged)
+                        break
+                    }
+                    switch event.type {
+                    case "snapshot":
+                        if let text = event.transcript {
+                            if turn.text.isEmpty && !text.isEmpty { trace("turn=\(turn.id) first delta") }
+                            turn.text = text
+                            self.flushTurns()
+                        }
+                    case "conversation.item.input_audio_transcription.delta":
+                        if let delta = event.delta, !delta.isEmpty {
+                            if turn.text.isEmpty { trace("turn=\(turn.id) first delta") }
+                            turn.text += delta
+                            if self.turns.first === turn {
+                                self.replacePartial(with: turn.text, for: turn, appending: delta)
+                            }
+                        }
+                    case "conversation.item.input_audio_transcription.completed":
+                        outcome = .finalized
+                        trace("turn=\(turn.id) final received")
+                        if let final = event.transcript { turn.text = final; self.flushTurns() }
+                        break receive
+                    case "error", "conversation.item.input_audio_transcription.failed":
+                        self.showFailure("转写失败")
+                        outcome = .serviceError
+                        trace("turn=\(turn.id) service error provider=\(provider) code=\(event.error?.code ?? "unknown")")
+                        break receive
+                    default: continue
                     }
                 }
-                turn.connection?.close()
-                if !Task.isCancelled { self?.finish(turn, reason: outcome) }
-                sender?.cancel()
-            } onCancel: {
-                connection.close()
+            } catch {
+                if !Task.isCancelled {
+                    let failure = error as NSError
+                    outcome = failure.domain == "DoubaoASR" ? .serviceError : .connectionError
+                    self?.showFailure(outcome == .serviceError ? "转写失败" : "连接失败")
+                    trace("turn=\(turn.id) connection error domain=\(failure.domain) code=\(failure.code) description=\(failure.localizedDescription)")
+                }
             }
+            if !Task.isCancelled { self?.finish(turn, reason: outcome) }
         }
     }
 
@@ -560,14 +601,12 @@ final class DemoKeyboardViewController: UIInputViewController {
         }
     }
 
-    private func replacePartial(with text: String, for turn: Turn? = nil) {
-        guard text != insertedPartial else { return }
-        // Only rewrite the suffix that changed to minimise flicker in the host field.
-        let common = zip(insertedPartial, text).prefix { $0 == $1 }.count
-        for _ in 0..<(insertedPartial.count - common) { textDocumentProxy.deleteBackward() }
-        let suffix = String(text.dropFirst(common))
-        if !suffix.isEmpty {
-            textDocumentProxy.insertText(suffix)
+    private func replacePartial(with text: String, for turn: Turn? = nil, appending delta: String? = nil) {
+        guard delta != nil || text != insertedPartial else { return }
+        let edit = transcriptEdit(from: insertedPartial, to: text, appending: delta)
+        for _ in 0..<edit.deletions { textDocumentProxy.deleteBackward() }
+        if !edit.suffix.isEmpty {
+            textDocumentProxy.insertText(String(edit.suffix))
             if let turn, !turn.firstTextLogged {
                 turn.firstTextLogged = true
                 trace("turn=\(turn.id) first text inserted")
@@ -585,14 +624,8 @@ final class DemoKeyboardViewController: UIInputViewController {
     private func finish(_ turn: Turn, reason: EndReason) {
         guard !turn.done else { return }
         logEnd(turn, reason: reason)
-        turn.done = true
-        turn.connection?.close()
-        turn.connection = nil
-        turn.task?.cancel()
-        turn.task = nil
-        turn.timeout?.cancel()
-        turn.timeout = nil
-        turn.audio.finish()
+        if reason != .finalized { pendingSendDocument = nil }
+        turn.complete()
         if recording === turn {
             recording = nil
             capture.stop()
@@ -605,7 +638,6 @@ final class DemoKeyboardViewController: UIInputViewController {
                 textDocumentProxy.insertText("\n")
             }
         }
-        updateReturnButton()
         updateFeedback()
     }
 
@@ -627,11 +659,7 @@ final class DemoKeyboardViewController: UIInputViewController {
         recording = nil
         for turn in turns {
             if !turn.done { logEnd(turn, reason: reason) }
-            turn.done = true
-            turn.connection?.close()
-            turn.task?.cancel()
-            turn.timeout?.cancel()
-            turn.audio.finish()
+            turn.complete()
         }
         turns.removeAll()
         capture.stop()
@@ -641,20 +669,90 @@ final class DemoKeyboardViewController: UIInputViewController {
 
     // MARK: - UI
 
-    @objc private func beginDeleteTouch() {
+    private func playKeyFeedback() {
+        guard view.window != nil else { return }
+        UIDevice.current.playInputClick()
+        keyTapFeedback.selectionChanged()
+        keyTapFeedback.prepare()
+    }
+
+    @objc private func switchPanel() {
+        stopRepeatingDelete()
+        englishPanel.endInteraction()
+        deletingFromHold = false
+        isDictationTouchDown = false
+        touchStartedAt = nil
+        clearHandwriting(reason: "panel-switched")
+        showsEnglish.toggle()
+        if showsEnglish {
+            pendingSendDocument = nil
+            stopDictation()
+            discardStandby()
+            standbyState = "english-panel"
+            englishPanel.reset()
+        } else {
+            prepareStandby()
+        }
+        dictationPanel.isHidden = showsEnglish
+        englishPanel.isHidden = !showsEnglish
+        updatePanelHeight()
+        render()
+        UIAccessibility.post(notification: .layoutChanged, argument: showsEnglish ? englishPanel.panelButton : modeButton)
+    }
+
+    private func updatePanelHeight() {
+        let englishHeight = traitCollection.verticalSizeClass == .compact ? Panel.compactEnglishHeight : Panel.englishHeight
+        panelHeight.constant = showsEnglish ? englishHeight : Panel.height
+    }
+
+    private func prepareForManualEdit() {
+        if showsEnglish, !turns.isEmpty {
+            finishRecognition(reason: .manualEdit)
+        }
+    }
+
+    private func beginCursorDrag() -> Bool {
+        guard showsEnglish else { return false }
+        stopRepeatingDelete()
+        prepareForManualEdit()
+        cursorDocument = textDocumentProxy.documentIdentifier
+        keyTapFeedback.selectionChanged()
+        keyTapFeedback.prepare()
+        return true
+    }
+
+    private func moveCursor(by offset: Int) {
+        let proxy = textDocumentProxy
+        guard showsEnglish, cursorDocument == proxy.documentIdentifier else {
+            englishPanel.endInteraction()
+            return
+        }
+        proxy.adjustTextPosition(byCharacterOffset: offset)
+    }
+
+    private var activeDeleteButton: UIButton {
+        showsEnglish ? englishPanel.currentDeleteButton : deleteButton
+    }
+
+    @objc private func beginDeleteTouch(_ sender: UIButton) {
+        guard sender === activeDeleteButton else { return }
         stopRepeatingDelete()
         deletingFromHold = false
     }
 
-    @objc private func pressDelete() {
-        guard !deletingFromHold, !capture.isCapturing, turns.isEmpty else { return }
+    @objc private func pressDelete(_ sender: UIButton) {
+        guard sender === activeDeleteButton, !deletingFromHold else { return }
+        prepareForManualEdit()
+        guard !capture.isCapturing, turns.isEmpty else { return }
         stopRepeatingDelete()
         textDocumentProxy.deleteBackward()
     }
 
     @objc private func holdDelete(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.view === activeDeleteButton else { return }
         switch gesture.state {
         case .began:
+            prepareForManualEdit()
             guard !capture.isCapturing, turns.isEmpty else { return }
             stopRepeatingDelete()
             deletingFromHold = true
@@ -671,7 +769,7 @@ final class DemoKeyboardViewController: UIInputViewController {
                     let proxy = self.textDocumentProxy
                     if !clearing && ProcessInfo.processInfo.systemUptime - started >= 0.8 {
                         clearing = true
-                        self.gestureHint.text = "正在清空"
+                        self.setDeleteHint("正在清空")
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     }
                     if clearing, let suffix = proxy.documentContextAfterInput, !suffix.isEmpty {
@@ -690,9 +788,9 @@ final class DemoKeyboardViewController: UIInputViewController {
                     for _ in 0..<batch { proxy.deleteBackward() }
                     try? await Task.sleep(for: .milliseconds(clearing ? 40 : 80))
                 }
-                self?.gestureHint.text = ""
+                self?.setDeleteHint(nil)
             }
-            gestureHint.text = "继续按住清空"
+            setDeleteHint("继续按住清空")
         case .ended, .cancelled, .failed:
             stopRepeatingDelete()
             // Keep suppressing touchUpInside for this release. The next
@@ -704,18 +802,23 @@ final class DemoKeyboardViewController: UIInputViewController {
     private func stopRepeatingDelete() {
         clearTextTask?.cancel()
         clearTextTask = nil
-        gestureHint.text = ""
+        setDeleteHint(nil)
     }
 
-    @objc private func pressReturn() {
-        guard recording == nil else { return }
-        if !turns.isEmpty {
-            if textDocumentProxy.returnKeyType == .send {
-                pendingSendDocument = textDocumentProxy.documentIdentifier
-            }
+    private func setDeleteHint(_ text: String?) {
+        gestureHint.text = text
+        gestureHint.isHidden = text == nil
+        gestureHint.backgroundColor = showsEnglish ? .systemBackground : .clear
+    }
+
+    @objc private func pressReturn(_ sender: UIButton) {
+        guard sender === (showsEnglish ? englishPanel.returnButton : returnButton), recording == nil else { return }
+        if !turns.isEmpty, textDocumentProxy.returnKeyType == .send {
+            pendingSendDocument = textDocumentProxy.documentIdentifier
             return
         }
-        textDocumentProxy.insertText("\n")
+        prepareForManualEdit()
+        if turns.isEmpty { textDocumentProxy.insertText("\n") }
     }
 
     private func updateReturnButton() {
@@ -733,14 +836,23 @@ final class DemoKeyboardViewController: UIInputViewController {
         default: title = "换行"
         }
         let isSubmission = title != "换行"
-        returnButton.setTitle(isSubmission ? title : nil, for: .normal)
-        returnButton.setImage(isSubmission ? nil : UIImage(systemName: "return"), for: .normal)
-        returnButton.accessibilityLabel = title
-        returnButton.tintColor = isSubmission ? .white : .label
-        returnButton.setTitleColor(isSubmission ? .white : .label, for: .normal)
-        returnButton.backgroundColor = isSubmission ? Panel.sendColor : .secondarySystemBackground
-        returnButton.isEnabled = (recording == nil && !turns.isEmpty && textDocumentProxy.returnKeyType == .send) || textDocumentProxy.enablesReturnKeyAutomatically != true || textDocumentProxy.hasText
-        returnButton.alpha = returnButton.isEnabled ? 1 : 0.5
+        let hasInput = textDocumentProxy.enablesReturnKeyAutomatically != true || textDocumentProxy.hasText
+        let canQueueSend = recording == nil && !turns.isEmpty && textDocumentProxy.returnKeyType == .send
+        let enabled = hasInput || canQueueSend
+        let ink: UIColor = isSubmission ? .white : .label
+        for button in [returnButton, englishPanel.returnButton] {
+            button.setTitle(isSubmission ? title : nil, for: .normal)
+            button.setImage(isSubmission ? nil : UIImage(systemName: "return"), for: .normal)
+            button.accessibilityLabel = title
+            button.tintColor = ink
+            button.setTitleColor(ink, for: .normal)
+            button.isEnabled = enabled
+            button.alpha = enabled ? 1 : 0.5
+        }
+        returnButton.backgroundColor = isSubmission ? Panel.sendColor : KeyboardColors.action
+        englishPanel.returnButton.setTitleColor(ink, for: .highlighted)
+        englishPanel.returnButton.setFace(isSubmission ? KeyboardColors.submit : KeyboardColors.action,
+                                         pressed: isSubmission ? KeyboardColors.pressedSubmit : KeyboardColors.pressedAction)
     }
 
     private func configureView() {
@@ -748,6 +860,9 @@ final class DemoKeyboardViewController: UIInputViewController {
         gestureHint.textAlignment = .center
         gestureHint.textColor = .secondaryLabel
         gestureHint.isUserInteractionEnabled = false
+        gestureHint.layer.cornerRadius = 6
+        gestureHint.clipsToBounds = true
+        gestureHint.isHidden = true
         wave.frame = CGRect(origin: .zero, size: Panel.meterSize)
         wave.fillColor = nil
         wave.lineWidth = 2
@@ -787,39 +902,79 @@ final class DemoKeyboardViewController: UIInputViewController {
         hold.allowableMovement = .greatestFiniteMagnitude
         dictateButton.addGestureRecognizer(hold)
 
-        nextKeyboardButton.accessibilityLabel = "切换键盘"
-        nextKeyboardButton.setImage(UIImage(systemName: "globe"), for: .normal)
-        nextKeyboardButton.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
-
-        returnButton.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
         returnButton.layer.cornerRadius = Panel.keyCornerRadius
         deleteButton.layer.cornerRadius = Panel.keyCornerRadius
-        deleteButton.backgroundColor = .secondarySystemBackground
+        deleteButton.backgroundColor = KeyboardColors.action
         returnButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
-        returnButton.addTarget(self, action: #selector(pressReturn), for: .touchUpInside)
-
-        deleteButton.setImage(UIImage(systemName: "delete.left"), for: .normal)
-        deleteButton.accessibilityLabel = "删除"
-        deleteButton.accessibilityHint = "轻点删除一个字，按住连续删除，继续按住清空输入框"
-        deleteButton.tintColor = .label
-        deleteButton.addTarget(self, action: #selector(beginDeleteTouch), for: .touchDown)
-        deleteButton.addTarget(self, action: #selector(pressDelete), for: .touchUpInside)
-        let deleteHold = UILongPressGestureRecognizer(target: self, action: #selector(holdDelete(_:)))
-        deleteHold.minimumPressDuration = 0.4
-        deleteButton.addGestureRecognizer(deleteHold)
+        returnButton.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
+        for button in [returnButton, englishPanel.returnButton] {
+            button.addTarget(self, action: #selector(pressReturn(_:)), for: .touchUpInside)
+        }
+        for button in [deleteButton, englishPanel.deleteButton, englishPanel.emojiPicker.deleteButton] {
+            button.setImage(UIImage(systemName: "delete.left"), for: .normal)
+            button.accessibilityLabel = "删除"
+            button.accessibilityHint = "轻点删除一个字，按住连续删除，继续按住清空输入框"
+            if button === deleteButton { button.tintColor = .label }
+            button.addTarget(self, action: #selector(beginDeleteTouch(_:)), for: .touchDown)
+            button.addTarget(self, action: #selector(pressDelete(_:)), for: .touchUpInside)
+            let deleteHold = UILongPressGestureRecognizer(target: self, action: #selector(holdDelete(_:)))
+            deleteHold.minimumPressDuration = 0.4
+            button.addGestureRecognizer(deleteHold)
+        }
+        for button in [nextKeyboardButton, englishPanel.globeButton] {
+            button.accessibilityLabel = "切换键盘"
+            button.setImage(UIImage(systemName: "globe"), for: .normal)
+            if button === nextKeyboardButton { button.tintColor = .label }
+            button.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
+        }
+        modeButton.setTitle("ABC", for: .normal)
+        modeButton.setTitleColor(.label, for: .normal)
+        modeButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+        modeButton.backgroundColor = KeyboardColors.action
+        modeButton.layer.cornerRadius = Panel.keyCornerRadius
+        modeButton.accessibilityLabel = "切到英文输入"
+        for button in [modeButton, deleteButton, returnButton] {
+            button.addAction(UIAction { [weak self] _ in self?.playKeyFeedback() }, for: .touchDown)
+        }
+        modeButton.addTarget(self, action: #selector(switchPanel), for: .touchUpInside)
+        englishPanel.panelButton.addTarget(self, action: #selector(switchPanel), for: .touchUpInside)
+        englishPanel.onKeyDown = { [weak self] in self?.playKeyFeedback() }
+        englishPanel.onCursorStart = { [weak self] in self?.beginCursorDrag() ?? false }
+        englishPanel.onCursorStep = { [weak self] offset in self?.moveCursor(by: offset) }
+        englishPanel.onCursorEnd = { [weak self] in self?.cursorDocument = nil }
+        englishPanel.insertText = { [weak self] text in
+            guard let self, self.showsEnglish else { return }
+            self.stopRepeatingDelete()
+            self.prepareForManualEdit()
+            self.textDocumentProxy.insertText(text)
+            self.updateReturnButton()
+        }
 
         setupHandwriting()
-        for subview in [dictateButton, meter, gestureHint, nextKeyboardButton, returnButton, deleteButton] {
+        englishPanel.isHidden = true
+        for subview in [dictationPanel, englishPanel, gestureHint] {
             subview.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(subview)
         }
+        for subview in [dictateButton, meter, nextKeyboardButton, returnButton, deleteButton, modeButton] {
+            subview.translatesAutoresizingMaskIntoConstraints = false
+            dictationPanel.addSubview(subview)
+        }
         let safeArea = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            // Size the extension's root view so the host gets back the space.
-            view.heightAnchor.constraint(equalToConstant: Panel.height),
+            panelHeight,
+            dictationPanel.topAnchor.constraint(equalTo: view.topAnchor),
+            dictationPanel.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            dictationPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            dictationPanel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            englishPanel.topAnchor.constraint(equalTo: view.topAnchor),
+            englishPanel.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            englishPanel.leadingAnchor.constraint(equalTo: safeArea.leadingAnchor),
+            englishPanel.trailingAnchor.constraint(equalTo: safeArea.trailingAnchor),
             gestureHint.centerXAnchor.constraint(equalTo: meter.centerXAnchor),
             gestureHint.centerYAnchor.constraint(equalTo: meter.centerYAnchor),
             gestureHint.widthAnchor.constraint(equalToConstant: 160),
+            gestureHint.heightAnchor.constraint(equalToConstant: 24),
             meter.centerXAnchor.constraint(equalTo: dictateButton.centerXAnchor),
             meter.topAnchor.constraint(equalTo: view.topAnchor, constant: 14),
             meter.widthAnchor.constraint(equalToConstant: Panel.meterSize.width),
@@ -838,9 +993,12 @@ final class DemoKeyboardViewController: UIInputViewController {
 
             nextKeyboardButton.widthAnchor.constraint(equalToConstant: 44),
             nextKeyboardButton.heightAnchor.constraint(equalToConstant: Panel.actionHeight),
+            modeButton.widthAnchor.constraint(equalToConstant: 44),
+            modeButton.heightAnchor.constraint(equalToConstant: Panel.actionHeight),
+            modeButton.bottomAnchor.constraint(equalTo: returnButton.topAnchor, constant: -4),
         ])
-        view.addSubview(handwritingChoices)
-        view.addSubview(handwriting)
+        dictationPanel.addSubview(handwritingChoices)
+        dictationPanel.addSubview(handwriting)
         NSLayoutConstraint.activate([
             handwriting.topAnchor.constraint(equalTo: view.topAnchor),
             handwriting.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -904,7 +1062,7 @@ final class DemoKeyboardViewController: UIInputViewController {
         observer.delaysTouchesBegan = false
         observer.delaysTouchesEnded = false
         observer.cancelsTouchesInView = false
-        view.addGestureRecognizer(observer)
+        dictationPanel.addGestureRecognizer(observer)
     }
 
     private func logHandwritingTouch(_ touch: UITouch) {
@@ -925,7 +1083,8 @@ final class DemoKeyboardViewController: UIInputViewController {
     private func handwritingRejection(at point: CGPoint) -> String? {
         guard handwriting.bounds.contains(point) else { return "outside-panel" }
         let reserved = [("record-key", dictateButton as UIView), ("delete-key", deleteButton as UIView),
-                        ("return-key", returnButton as UIView), ("switch-key", nextKeyboardButton as UIView)]
+                        ("return-key", returnButton as UIView), ("switch-key", nextKeyboardButton as UIView),
+                        ("mode-key", modeButton as UIView)]
         for (name, control) in reserved where !control.isHidden {
             let localPoint = control.convert(point, from: handwriting)
             if control.point(inside: localPoint, with: nil) { return name }
@@ -977,6 +1136,7 @@ final class DemoKeyboardViewController: UIInputViewController {
                     self?.clearHandwriting(reason: "candidate-context-changed")
                     return
                 }
+                self.playKeyFeedback()
                 self.clearHandwriting()
                 self.textDocumentProxy.insertText(candidate)
                 trace("handwriting candidate inserted")
@@ -987,7 +1147,10 @@ final class DemoKeyboardViewController: UIInputViewController {
         clear.setImage(UIImage(systemName: "xmark"), for: .normal)
         clear.tintColor = .secondaryLabel
         clear.accessibilityLabel = "清除手写笔迹"
-        clear.addAction(UIAction { [weak self] _ in self?.clearHandwriting(reason: "clear-key") }, for: .touchUpInside)
+        clear.addAction(UIAction { [weak self] _ in
+            self?.playKeyFeedback()
+            self?.clearHandwriting(reason: "clear-key")
+        }, for: .touchUpInside)
         handwritingChoices.addArrangedSubview(clear)
         handwritingChoices.isHidden = false
     }
@@ -1015,6 +1178,7 @@ final class DemoKeyboardViewController: UIInputViewController {
                 deleteButton.topAnchor.constraint(equalTo: meter.topAnchor),
                 nextKeyboardButton.centerYAnchor.constraint(equalTo: returnButton.centerYAnchor),
                 deleteButton.leftAnchor.constraint(equalTo: returnButton.leftAnchor),
+                modeButton.leftAnchor.constraint(equalTo: returnButton.leftAnchor),
                 returnButton.leftAnchor.constraint(equalTo: safeArea.leftAnchor, constant: Panel.sideInset),
                 returnButton.rightAnchor.constraint(lessThanOrEqualTo: dictateButton.leftAnchor, constant: -8),
                 nextKeyboardButton.rightAnchor.constraint(equalTo: safeArea.rightAnchor, constant: -Panel.sideInset),
@@ -1025,6 +1189,7 @@ final class DemoKeyboardViewController: UIInputViewController {
                 deleteButton.topAnchor.constraint(equalTo: meter.topAnchor),
                 nextKeyboardButton.centerYAnchor.constraint(equalTo: returnButton.centerYAnchor),
                 deleteButton.rightAnchor.constraint(equalTo: returnButton.rightAnchor),
+                modeButton.rightAnchor.constraint(equalTo: returnButton.rightAnchor),
                 returnButton.rightAnchor.constraint(equalTo: safeArea.rightAnchor, constant: -Panel.sideInset),
                 returnButton.leftAnchor.constraint(greaterThanOrEqualTo: dictateButton.rightAnchor, constant: 8),
                 nextKeyboardButton.leftAnchor.constraint(equalTo: safeArea.leftAnchor, constant: Panel.sideInset),
@@ -1034,6 +1199,7 @@ final class DemoKeyboardViewController: UIInputViewController {
                 deleteButton.widthAnchor.constraint(equalTo: returnButton.widthAnchor, multiplier: 0.618),
                 deleteButton.leftAnchor.constraint(equalTo: safeArea.leftAnchor, constant: Panel.sideInset),
                 deleteButton.centerYAnchor.constraint(equalTo: returnButton.centerYAnchor),
+                modeButton.leftAnchor.constraint(equalTo: deleteButton.leftAnchor),
                 returnButton.rightAnchor.constraint(equalTo: safeArea.rightAnchor, constant: -Panel.sideInset),
                 returnButton.leftAnchor.constraint(greaterThanOrEqualTo: dictateButton.rightAnchor, constant: 8),
                 nextKeyboardButton.leftAnchor.constraint(equalTo: safeArea.leftAnchor, constant: Panel.sideInset),
@@ -1048,7 +1214,7 @@ final class DemoKeyboardViewController: UIInputViewController {
         waveFade.frame = meter.bounds
         let frame = handwriting.bounds
         let layout = "\(keyboardHand?.rawValue ?? "unknown") \(Int(frame.width))x\(Int(frame.height))"
-        if !frame.isEmpty, layout != lastHandwritingLayout {
+        if !showsEnglish, !frame.isEmpty, layout != lastHandwritingLayout {
             lastHandwritingLayout = layout
             trace("handwriting canvas ready layout=\(layout)")
         }
@@ -1056,6 +1222,9 @@ final class DemoKeyboardViewController: UIInputViewController {
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
+        if isViewLoaded, traitCollection.verticalSizeClass != previousTraitCollection?.verticalSizeClass {
+            updatePanelHeight()
+        }
         if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
             refreshTheme()
         }
@@ -1067,20 +1236,16 @@ final class DemoKeyboardViewController: UIInputViewController {
         case .light?: overrideUserInterfaceStyle = .light
         default: overrideUserInterfaceStyle = .unspecified
         }
-        refreshTheme()
     }
 
     private func refreshTheme() {
-        view.backgroundColor = UIColor { traits in
-            UIColor(white: traits.userInterfaceStyle == .dark ? 0.2 : 0.87, alpha: 0.04)
-        }
         nextKeyboardButton.tintColor = .label
         deleteButton.tintColor = .label
         failureIcon.tintColor = .secondaryLabel
         handwriting.setNeedsDisplay()
         wave.strokeColor = UIColor.secondaryLabel.resolvedColor(with: traitCollection).cgColor
-        updateReturnButton()
         updateFeedback()
+        updatePanelAppearance()
     }
 
     private func updateMeter(_ bands: [UInt8]) {
@@ -1142,15 +1307,14 @@ final class DemoKeyboardViewController: UIInputViewController {
     private func render() {
         updateReturnButton()
         nextKeyboardButton.isHidden = !needsInputModeSwitchKey
+        englishPanel.globeButton.isHidden = !needsInputModeSwitchKey
+        updatePanelAppearance()
     }
-}
 
-private struct TranscriptionEvent: Decodable {
-    struct APIError: Decodable { let code: String? }
-    let type: String
-    let delta: String?
-    let transcript: String?
-    let error: APIError?
+    private func updatePanelAppearance() {
+        view.backgroundColor = Panel.background
+        englishPanel.refreshAppearance(for: traitCollection)
+    }
 }
 
 private final class ConnectionObserver: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
@@ -1233,70 +1397,6 @@ private final class PreparedConnection {
     }
 
     deinit { close() }
-}
-
-private enum DoubaoWire {
-    static func frame(_ type: UInt8, _ payload: Data) -> Data {
-        var result = Data([0x11, type, type == 0x10 ? 0x10 : 0, 0])
-        var size = UInt32(payload.count).bigEndian
-        withUnsafeBytes(of: &size) { result.append(contentsOf: $0) }
-        result.append(payload)
-        return result
-    }
-
-    static func decode(_ frame: Data) throws -> TranscriptionEvent {
-        let bytes = Array(frame)
-        guard bytes.count >= 8, bytes[0] >> 4 == 1 else { throw URLError(.cannotParseResponse) }
-        let flags = bytes[1] & 15
-        let kind = bytes[1] >> 4
-        var offset = Int(bytes[0] & 15) * 4
-        func word() throws -> UInt32 {
-            guard offset >= 4, offset + 4 <= bytes.count else { throw URLError(.cannotParseResponse) }
-            defer { offset += 4 }
-            return bytes[offset..<offset+4].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        }
-        if kind == 15 { throw NSError(domain: "DoubaoASR", code: Int(try word())) }
-        guard kind == 9 else { throw URLError(.cannotParseResponse) }
-        if flags & 1 != 0 { _ = try word() }
-        if flags & 4 != 0 { _ = try word() }
-        let size = Int(try word())
-        guard size == bytes.count - offset else { throw URLError(.cannotParseResponse) }
-        var payload = Data(bytes[offset...])
-        switch bytes[2] & 15 {
-        case 0: break
-        case 1: payload = try gunzip(payload)
-        default: throw URLError(.cannotDecodeContentData)
-        }
-        struct Response: Decodable {
-            struct Result: Decodable { let text: String? }
-            let result: Result?
-        }
-        let text = try JSONDecoder().decode(Response.self, from: payload).result?.text
-        return TranscriptionEvent(type: flags & 2 != 0 ? "conversation.item.input_audio_transcription.completed" : "snapshot", delta: nil, transcript: text, error: nil)
-    }
-
-    private static func gunzip(_ input: Data) throws -> Data {
-        var stream = z_stream()
-        guard inflateInit2_(&stream, 31, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { throw URLError(.cannotDecodeContentData) }
-        defer { inflateEnd(&stream) }
-        return try input.withUnsafeBytes { raw in
-            stream.next_in = UnsafeMutablePointer(mutating: raw.bindMemory(to: UInt8.self).baseAddress)
-            stream.avail_in = UInt32(raw.count)
-            var result = Data()
-            var buffer = [UInt8](repeating: 0, count: 16384)
-            while result.count < 4_194_304 {
-                let status = buffer.withUnsafeMutableBufferPointer { out in
-                    stream.next_out = out.baseAddress
-                    stream.avail_out = UInt32(out.count)
-                    return inflate(&stream, Z_NO_FLUSH)
-                }
-                result.append(contentsOf: buffer.prefix(buffer.count - Int(stream.avail_out)))
-                if status == Z_STREAM_END { return result }
-                guard status == Z_OK else { break }
-            }
-            throw URLError(.cannotDecodeContentData)
-        }
-    }
 }
 
 private enum ModelDownloadSession {

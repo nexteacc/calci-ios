@@ -89,19 +89,25 @@ async def forward_audio(phone, upstream):
         }))
 
 
-async def forward_transcript(phone, upstream):
+async def upstream_events(upstream, stage):
     async for message in upstream:
         event = json.loads(message)
         kind = event["type"]
+        if kind in ("error", "conversation.item.input_audio_transcription.failed"):
+            log_upstream_error(stage, event)
+            raise ValueError(f"{stage} failed")
+        yield kind, event
+    raise ValueError(f"upstream closed during {stage}")
+
+
+async def forward_transcript(phone, upstream):
+    async for kind, event in upstream_events(upstream, "transcription"):
         if kind == "conversation.item.input_audio_transcription.delta":
             await phone.send(json.dumps({"type": "delta", "text": event["delta"]}))
         elif kind == "conversation.item.input_audio_transcription.completed":
             logging.info("OpenAI final transcript received: characters=%d", len(event["transcript"]))
             await phone.send(json.dumps({"type": "final", "text": event["transcript"]}))
             return
-        elif kind in ("error", "conversation.item.input_audio_transcription.failed"):
-            log_upstream_error("transcription", event)
-            raise ValueError("transcription failed")
 
 
 async def transcribe(phone, key):
@@ -109,16 +115,10 @@ async def transcribe(phone, key):
                        open_timeout=10, close_timeout=1, proxy=None) as upstream:
         await upstream.send(json.dumps(SESSION_UPDATE))
         async with asyncio.timeout(10):
-            async for message in upstream:
-                event = json.loads(message)
-                if event["type"] == "session.updated":
+            async for kind, _ in upstream_events(upstream, "session configuration"):
+                if kind == "session.updated":
                     logging.info("OpenAI transcription session ready")
                     break
-                if event["type"] == "error":
-                    log_upstream_error("session configuration", event)
-                    raise ValueError("session configuration rejected")
-            else:
-                raise ValueError("session closed during configuration")
         sender = asyncio.create_task(forward_audio(phone, upstream))
         receiver = asyncio.create_task(forward_transcript(phone, upstream))
         try:
@@ -137,6 +137,8 @@ async def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     key = load_api_key()
     token = (LOCAL / "relay-token").read_text().strip()
+    if not token:
+        raise SystemExit("Calci relay token is unavailable.")
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(LOCAL / "relay-cert.pem", LOCAL / "relay-key.pem")
 

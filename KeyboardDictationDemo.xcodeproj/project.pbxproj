@@ -18,6 +18,10 @@
 		FFFFFFFFFFFFFFFFFFFFFF03 /* APIKeyStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFFFFFFFFFFFFFFFFFFFF01 /* APIKeyStore.swift */; };
 		FFFFFFFFFFFFFFFFFFFFFF05 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = FFFFFFFFFFFFFFFFFFFFFF04 /* Assets.xcassets */; };
 		FFFFFFFFFFFFFFFFFFFFFF08 /* HandwritingCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFFFFFFFFFFFFFFFFFFFF07 /* HandwritingCanvas.swift */; };
+		20E200A592444D3C85F674BA /* Transcription.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9C98147E44C4DC2A1C02FB1 /* Transcription.swift */; };
+		FFFFFFFFFFFFFFFFFFFFFF0C /* EnglishKeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFFFFFFFFFFFFFFFFFFFF0B /* EnglishKeyboardView.swift */; };
+		FFFFFFFFFFFFFFFFFFFFFF0E /* EmojiKeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFFFFFFFFFFFFFFFFFFFF0D /* EmojiKeyboardView.swift */; };
+		FFFFFFFFFFFFFFFFFFFFFF0A /* CalciLaunchAnimation.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFFFFFFFFFFFFFFFFFFFF09 /* CalciLaunchAnimation.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -60,6 +64,10 @@
 		FFFFFFFFFFFFFFFFFFFFFF01 /* APIKeyStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/CalciCredentials/APIKeyStore.swift; sourceTree = SOURCE_ROOT; };
 		FFFFFFFFFFFFFFFFFFFFFF04 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = SOURCE_ROOT; };
 		FFFFFFFFFFFFFFFFFFFFFF07 /* HandwritingCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/KeyboardDictationDemoKeyboard/HandwritingCanvas.swift; sourceTree = SOURCE_ROOT; };
+		D9C98147E44C4DC2A1C02FB1 /* Transcription.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/KeyboardDictationDemoKeyboard/Transcription.swift; sourceTree = SOURCE_ROOT; };
+		FFFFFFFFFFFFFFFFFFFFFF0B /* EnglishKeyboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/KeyboardDictationDemoKeyboard/EnglishKeyboardView.swift; sourceTree = SOURCE_ROOT; };
+		FFFFFFFFFFFFFFFFFFFFFF0D /* EmojiKeyboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/KeyboardDictationDemoKeyboard/EmojiKeyboardView.swift; sourceTree = SOURCE_ROOT; };
+		FFFFFFFFFFFFFFFFFFFFFF09 /* CalciLaunchAnimation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/KeyboardDictationDemo/CalciLaunchAnimation.swift; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -95,12 +103,16 @@
 			isa = PBXGroup;
 			children = (
 				FFFFFFFFFFFFFFFFFFFFFF07 /* HandwritingCanvas.swift */,
+				D9C98147E44C4DC2A1C02FB1 /* Transcription.swift */,
+				FFFFFFFFFFFFFFFFFFFFFF0B /* EnglishKeyboardView.swift */,
+				FFFFFFFFFFFFFFFFFFFFFF0D /* EmojiKeyboardView.swift */,
 				FFFFFFFFFFFFFFFFFFFFFF04 /* Assets.xcassets */,
 				000000000000000000000002 /* DemoKeyboardViewController.swift */,
 				000000000000000000000003 /* WebAudioCapture.swift */,
 				000000000000000000000004 /* KeyboardInfo.plist */,
 				00000000000000000000000C /* ContentView.swift */,
 				00000000000000000000000D /* KeyboardDictationDemo.swift */,
+				FFFFFFFFFFFFFFFFFFFFFF09 /* CalciLaunchAnimation.swift */,
 				00000000000000000000000E /* Info.plist */,
 				00000000000000000000001A /* Products */,
 				943CF1CA457E9B2761525C07 /* Pods */,
@@ -270,6 +282,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				FFFFFFFFFFFFFFFFFFFFFF08 /* HandwritingCanvas.swift in Sources */,
+				20E200A592444D3C85F674BA /* Transcription.swift in Sources */,
+				FFFFFFFFFFFFFFFFFFFFFF0C /* EnglishKeyboardView.swift in Sources */,
+				FFFFFFFFFFFFFFFFFFFFFF0E /* EmojiKeyboardView.swift in Sources */,
 				FFFFFFFFFFFFFFFFFFFFFF02 /* APIKeyStore.swift in Sources */,
 				000000000000000000000008 /* DemoKeyboardViewController.swift in Sources */,
 				000000000000000000000009 /* WebAudioCapture.swift in Sources */,
@@ -283,6 +298,7 @@
 				FFFFFFFFFFFFFFFFFFFFFF03 /* APIKeyStore.swift in Sources */,
 				000000000000000000000012 /* ContentView.swift in Sources */,
 				000000000000000000000013 /* KeyboardDictationDemo.swift in Sources */,
+				FFFFFFFFFFFFFFFFFFFFFF0A /* CalciLaunchAnimation.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

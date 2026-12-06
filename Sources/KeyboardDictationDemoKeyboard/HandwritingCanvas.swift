@@ -154,35 +154,25 @@ final class HandwritingRecognizer {
     }
 
     #if canImport(MLKitDigitalInkRecognition)
-    private struct Language {
-        let model: DigitalInkRecognitionModel
-        var engine: DigitalInkRecognizer?
-    }
-
     private let languages = ["zh-Hani-CN", "en"]
-    private lazy var models: [String: Language] = {
-        var result: [String: Language] = [:]
-        for tag in languages {
-            if let id = DigitalInkRecognitionModelIdentifier(forLanguageTag: tag) {
-                result[tag] = Language(model: DigitalInkRecognitionModel(modelIdentifier: id))
-            }
+    private lazy var models = languages.reduce(into: [String: DigitalInkRecognitionModel]()) { models, tag in
+        if let id = DigitalInkRecognitionModelIdentifier(forLanguageTag: tag) {
+            models[tag] = DigitalInkRecognitionModel(modelIdentifier: id)
         }
-        return result
-    }()
+    }
+    private var engines: [String: DigitalInkRecognizer] = [:]
 
     private func engine(for tag: String) -> DigitalInkRecognizer? {
-        guard var language = models[tag] else { return nil }
-        if let engine = language.engine { return engine }
-        guard ModelManager.modelManager().isModelDownloaded(language.model) else { return nil }
-        let engine = DigitalInkRecognizer.digitalInkRecognizer(options: DigitalInkRecognizerOptions(model: language.model))
-        language.engine = engine
-        models[tag] = language
+        if let engine = engines[tag] { return engine }
+        guard let model = models[tag], ModelManager.modelManager().isModelDownloaded(model) else { return nil }
+        let engine = DigitalInkRecognizer.digitalInkRecognizer(options: DigitalInkRecognizerOptions(model: model))
+        engines[tag] = engine
         return engine
     }
 
     private func installModel(_ tag: String, fullAccess: Bool, log: @escaping (String) -> Void,
                               update: (String, Double?) -> Void) async {
-        guard let model = models[tag]?.model else { update("error:不支持该语言", nil); return }
+        guard let model = models[tag] else { update("error:不支持该语言", nil); return }
         let manager = ModelManager.modelManager()
         if manager.isModelDownloaded(model) { update("ready", 1); return }
         guard fullAccess else { update("error:请在键盘设置开启完全访问", nil); return }
@@ -303,9 +293,8 @@ final class HandwritingRecognizer {
         for rank in 0..<(ranked.map(\.count).max() ?? 0) {
             for list in ranked where list.indices.contains(rank) && !choices.contains(list[rank]) {
                 choices.append(list[rank])
-                if choices.count == 4 { break }
+                if choices.count == 4 { return choices }
             }
-            if choices.count == 4 { break }
         }
         return choices
     }

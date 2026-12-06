@@ -22,7 +22,8 @@ struct ContentView: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("麦克风", value: microphoneStatus)
+                statusRow("麦克风", value: Text(microphoneStatus),
+                          completed: microphone == .granted ? "已允许" : nil)
                 if microphone == .undetermined {
                     Button("允许使用麦克风", action: requestMicrophone)
                 } else if microphone == .denied {
@@ -39,14 +40,8 @@ struct ContentView: View {
             }
 
             Section {
-                LabeledContent("中文") {
-                    Text(inkModels.chineseProgress, format: .percent.precision(.fractionLength(0)))
-                        .monospacedDigit()
-                }
-                LabeledContent("英文") {
-                    Text(inkModels.englishProgress, format: .percent.precision(.fractionLength(0)))
-                        .monospacedDigit()
-                }
+                modelStatusRow("中文", progress: inkModels.chineseProgress, isReady: inkModels.isChineseReady)
+                modelStatusRow("英文", progress: inkModels.englishProgress, isReady: inkModels.isEnglishReady)
                 if let hint = inkModels.connectionHint {
                     if trialFocused {
                         Text(hint).font(.footnote).foregroundStyle(.secondary)
@@ -162,6 +157,32 @@ struct ContentView: View {
             .textCase(nil)
     }
 
+    private func statusRow(_ title: LocalizedStringKey, value: Text, completed: LocalizedStringKey?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            Text(title)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 12)
+            if let completed {
+                Image(systemName: "checkmark")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.green)
+                    .accessibilityLabel(Text(completed))
+            } else {
+                value
+                    .font(.subheadline)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func modelStatusRow(_ title: LocalizedStringKey, progress: Double, isReady: Bool) -> some View {
+        statusRow(title, value: Text(min(progress, 0.99), format: .percent.precision(.fractionLength(0))),
+                  completed: isReady ? "已下载" : nil)
+    }
+
     private var microphoneStatus: String {
         switch microphone {
         case .granted: "已允许"
@@ -194,9 +215,11 @@ final class HandwritingModelSetup: ObservableObject {
     private var heartbeat: Task<Void, Never>?
     private var started: Double = 0
 
-    var chineseProgress: Double { status?.chinese == "ready" ? 1 : (status?.chineseProgress ?? 0) }
-    var englishProgress: Double { status?.english == "ready" ? 1 : (status?.englishProgress ?? 0) }
-    var isReady: Bool { status?.chinese == "ready" && status?.english == "ready" }
+    var isChineseReady: Bool { status?.chinese == "ready" }
+    var isEnglishReady: Bool { status?.english == "ready" }
+    var chineseProgress: Double { isChineseReady ? 1 : (status?.chineseProgress ?? 0) }
+    var englishProgress: Double { isEnglishReady ? 1 : (status?.englishProgress ?? 0) }
+    var isReady: Bool { isChineseReady && isEnglishReady }
     var needsRetry: Bool { !isReady }
     var canRetry: Bool {
         session == nil || connectionHint != nil || [status?.chinese, status?.english].contains {

@@ -5,11 +5,9 @@ import WebKit
 /// in a hidden `WKWebView`. WebKit performs the capture in its own processes, which avoids
 /// the keyboard-process audio restrictions that break `AVAudioEngine` / `AudioQueue`.
 ///
-/// Emits 16 kHz mono Int16 PCM chunks through `onAudio`.
+/// Emits mono Int16 PCM at the requested sample rate.
 @MainActor
 final class WebAudioCapture: NSObject {
-    static let sampleRate: Double = 24_000
-
     var onReady: (() -> Void)?
     var onStage: ((String, Int) -> Void)?
     var onAudio: ((Data, [UInt8]) -> Void)?
@@ -180,11 +178,13 @@ final class WebAudioCapture: NSObject {
           let written = 0, energy = 0;
           for (const sample of input) {
             energy += sample * sample; sum += sample; count += 1; position += 1;
-            if (position >= step) {
+            if (position < step) continue;
+            const pcm = Math.max(-1, Math.min(1, sum / count)) * 32767;
+            do {
+              output[written++] = pcm;
               position -= step;
-              output[written++] = Math.max(-1, Math.min(1, sum / count)) * 32767;
-              sum = 0; count = 0;
-            }
+            } while (position >= step);
+            sum = 0; count = 0;
           }
           // A level marker for diagnostics, independent of speech recognition.
           if (!signalLogged && Math.sqrt(energy / input.length) >= 0.01) {

@@ -6,8 +6,8 @@ public enum APIKeyStore {
         SharedKeychainItem(service: service, account: "personal")
     }
 
-    public static func read(_ service: String = "Calci.OpenAI") -> String? { item(service).read() }
-    public static func save(_ key: String, _ service: String = "Calci.OpenAI") -> Bool { item(service).save(key) }
+    public static func read(_ service: String = "Calci.OpenAI") -> String? { item(service).data().flatMap { String(data: $0, encoding: .utf8) } }
+    public static func save(_ key: String, _ service: String = "Calci.OpenAI") -> Bool { item(service).save(Data(key.utf8)) }
     public static func remove(_ service: String = "Calci.OpenAI") -> Bool { item(service).remove() }
 }
 
@@ -19,11 +19,11 @@ public enum KeyboardHand: String {
     private static let item = SharedKeychainItem(service: "Calci.KeyboardLayout", account: "hand")
 
     public static func read() -> Self {
-        guard let value = item.read(), let hand = Self(rawValue: value) else { return .right }
+        guard let data = item.data(), let value = String(data: data, encoding: .utf8), let hand = Self(rawValue: value) else { return .right }
         return hand
     }
 
-    public func save() -> Bool { Self.item.save(rawValue) }
+    public func save() -> Bool { Self.item.save(Data(rawValue.utf8)) }
 }
 
 public struct InkSetupStatus: Codable {
@@ -87,32 +87,33 @@ private struct SharedKeychainItem {
          kSecAttrAccessGroup as String: Bundle.main.object(forInfoDictionaryKey: "CalciCredentialGroup") as? String ?? ""]
     }
 
-    func read() -> String? {
+    func data() -> Data? {
         var lookup = query
         lookup[kSecReturnData as String] = true
         var result: CFTypeRef?
-        guard SecItemCopyMatching(lookup as CFDictionary, &result) == errSecSuccess,
-              let bytes = result as? Data else { return nil }
-        return String(data: bytes, encoding: .utf8)
+        guard SecItemCopyMatching(lookup as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
     }
 
     func decode<T: Decodable>(_ type: T.Type) -> T? {
-        guard let value = read() else { return nil }
-        return try? JSONDecoder().decode(type, from: Data(value.utf8))
+        guard let bytes = data() else { return nil }
+        return try? JSONDecoder().decode(type, from: bytes)
     }
 
     @discardableResult
     func encode<T: Encodable>(_ value: T) -> Bool {
         guard let data = try? JSONEncoder().encode(value) else { return false }
-        return save(String(decoding: data, as: UTF8.self))
+        return save(data)
     }
 
-    func save(_ value: String) -> Bool {
-        let values: [String: Any] = [kSecValueData as String: Data(value.utf8),
+    func save(_ data: Data) -> Bool {
+        let values: [String: Any] = [kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
         let status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
         if status != errSecItemNotFound { return status == errSecSuccess }
-        return SecItemAdd(query.merging(values) { _, new in new } as CFDictionary, nil) == errSecSuccess
+        let added = SecItemAdd(query.merging(values) { _, new in new } as CFDictionary, nil)
+        if added == errSecDuplicateItem { return SecItemUpdate(query as CFDictionary, values as CFDictionary) == errSecSuccess }
+        return added == errSecSuccess
     }
 
     func remove() -> Bool {
