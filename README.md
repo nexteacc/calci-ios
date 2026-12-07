@@ -2,6 +2,10 @@
 
 Calci 是一款 iPhone 键盘，集成了实时语音转写、中英文手写和英文输入，可在支持第三方键盘的应用中使用。
 
+[![观看 Calci 宣传片《圆键里的三个彩蛋》](docs/media/calci-easter-eggs.jpg)](docs/media/calci-easter-eggs.mp4)
+
+[观看《圆键里的三个彩蛋》 · 24 秒](docs/media/calci-easter-eggs.mp4)
+
 ## 功能
 
 - ✅ **实时语音转写** · 按住说话，边说边实时出字，文字校正。
