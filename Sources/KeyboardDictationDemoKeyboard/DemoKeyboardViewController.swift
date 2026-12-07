@@ -125,7 +125,9 @@ final class DemoKeyboardViewController: UIInputViewController {
     private let wave = CAShapeLayer()
     private let waveFade = CAGradientLayer()
     private let spinner = UIActivityIndicatorView(style: .medium)
-    private let failureIcon = UIImageView(image: UIImage(systemName: "exclamationmark.circle"))
+    private let failureFeedback = UINotificationFeedbackGenerator()
+    private var deleteHint: String?
+    private var isDictationHoldActive = false
     private var failureClear: Task<Void, Never>?
     private var failureMessage: String?
     private let keyTapFeedback = UISelectionFeedbackGenerator()
@@ -205,12 +207,13 @@ final class DemoKeyboardViewController: UIInputViewController {
         trace("keyboard loaded build=\(version) diagnosticsSchema=11")
         networkMonitor.pathUpdateHandler = { [weak self] path in
             let type: String
-            if path.status != .satisfied { type = "unavailable" }
+            if path.status == .unsatisfied { type = "unavailable" }
+            else if path.status == .requiresConnection { type = "requires-connection" }
             else if path.usesInterfaceType(.wifi) { type = "wifi" }
             else if path.usesInterfaceType(.cellular) { type = "cellular" }
             else if path.usesInterfaceType(.wiredEthernet) { type = "wired" }
             else { type = "other" }
-            Task { @MainActor [weak self] in self?.networkType = type }
+            Task { @MainActor [weak self] in self?.networkChanged(to: type) }
         }
         networkMonitor.start(queue: DispatchQueue(label: "calci.network-path"))
         ModelDownloadSession.install()
@@ -261,6 +264,8 @@ final class DemoKeyboardViewController: UIInputViewController {
         setupSession = nil
         clearHandwriting(reason: "keyboard-hidden")
         isDictationTouchDown = false
+        isDictationHoldActive = false
+        clearFailure()
         stopRepeatingDelete()
         discardStandby()
         standbyState = "keyboard-hidden"
@@ -341,10 +346,12 @@ final class DemoKeyboardViewController: UIInputViewController {
         switch gesture.state {
         case .began:
             isDictationTouchDown = false
+            isDictationHoldActive = true
+            clearFailure()
             stopRepeatingDelete()
             holdOrigin = gesture.location(in: view)
             trace("hold began ready=\(capture.isReady) capturing=\(capture.isCapturing) pending=\(turns.count)")
-            guard capture.isReady, !capture.isCapturing, recording == nil else { return }
+            guard recording == nil, !capture.isCapturing else { return }
             startDictation()
         case .changed:
             guard recording != nil else { return }
@@ -355,11 +362,13 @@ final class DemoKeyboardViewController: UIInputViewController {
                 releaseFeedback.impactOccurred()
             }
         case .ended:
+            finishHoldFeedback()
             guard capture.isCapturing else { return }
             stopDictation()
             releaseFeedback.impactOccurred()
             pressFeedback.prepare()
         case .cancelled, .failed:
+            finishHoldFeedback()
             endDictationTouch()
             cancelDictation(reason: .gestureCancelled)
         default:
@@ -396,8 +405,17 @@ final class DemoKeyboardViewController: UIInputViewController {
         standby = nil
     }
 
+    private func networkChanged(to type: String) {
+        networkType = type
+        guard type == "unavailable" else { return }
+        discardStandby()
+        guard !turns.isEmpty else { return }
+        finishRecognition(reason: .connectionError)
+        showFailure("网络中断，请重试")
+    }
+
     private func prepareStandby() {
-        guard !showsEnglish else { return }
+        guard !showsEnglish, networkType != "unavailable" else { return }
         let provider = APIKeyStore.read("Calci.Provider") ?? "OpenAI"
         guard provider == "OpenAI", standby == nil, hasFullAccess, AVAudioApplication.shared.recordPermission == .granted,
               let key = APIKeyStore.read(), !key.isEmpty else { return }
@@ -427,10 +445,17 @@ final class DemoKeyboardViewController: UIInputViewController {
     private func startDictation() {
         pendingSendDocument = nil
         trace("permissions fullAccess=\(hasFullAccess) microphone=\(AVAudioApplication.shared.recordPermission.rawValue)")
-        guard hasFullAccess, AVAudioApplication.shared.recordPermission == .granted else {
-            log.error("Keyboard or microphone permission missing")
+        guard hasFullAccess else { showFailure("请开启键盘完全访问"); return }
+        guard AVAudioApplication.shared.recordPermission == .granted else {
+            showFailure("请开启麦克风权限")
             return
         }
+        guard networkType != "unavailable" else {
+            trace("hold rejected reason=offline")
+            showFailure("无网络，联网后再试")
+            return
+        }
+        guard capture.isReady else { showFailure("麦克风未就绪，请重试"); return }
         let provider = APIKeyStore.read("Calci.Provider") ?? "OpenAI"
         let doubao = provider == "Doubao"
         if doubao { discardStandby() }
@@ -438,8 +463,6 @@ final class DemoKeyboardViewController: UIInputViewController {
             showFailure("请先保存服务密钥")
             return
         }
-        failureClear?.cancel()
-        failureMessage = nil
         let preflight = standbyState
         let age = Int((ProcessInfo.processInfo.systemUptime - standbySince) * 1000)
         standbyState = "consumed"
@@ -532,7 +555,15 @@ final class DemoKeyboardViewController: UIInputViewController {
                 if !Task.isCancelled {
                     let failure = error as NSError
                     outcome = failure.domain == "DoubaoASR" ? .serviceError : .connectionError
-                    self?.showFailure(outcome == .serviceError ? "转写失败" : "连接失败")
+                    let message: String
+                    if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorNotConnectedToInternet {
+                        message = turn.capturedBytes == 0 ? "无网络，联网后再试" : "网络中断，请重试"
+                    } else if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorNetworkConnectionLost {
+                        message = "网络中断，请重试"
+                    } else {
+                        message = outcome == .serviceError ? "转写失败，请重试" : "服务连接失败，请重试"
+                    }
+                    self?.showFailure(message)
                     trace("turn=\(turn.id) connection error domain=\(failure.domain) code=\(failure.code) description=\(failure.localizedDescription)")
                 }
             }
@@ -681,6 +712,8 @@ final class DemoKeyboardViewController: UIInputViewController {
         englishPanel.endInteraction()
         deletingFromHold = false
         isDictationTouchDown = false
+        isDictationHoldActive = false
+        clearFailure()
         touchStartedAt = nil
         clearHandwriting(reason: "panel-switched")
         showsEnglish.toggle()
@@ -806,8 +839,15 @@ final class DemoKeyboardViewController: UIInputViewController {
     }
 
     private func setDeleteHint(_ text: String?) {
+        deleteHint = text
+        updateHint()
+    }
+
+    private func updateHint() {
+        let text = deleteHint ?? failureMessage
         gestureHint.text = text
         gestureHint.isHidden = text == nil
+        meter.isHidden = text != nil
         gestureHint.backgroundColor = showsEnglish ? .systemBackground : .clear
     }
 
@@ -878,15 +918,11 @@ final class DemoKeyboardViewController: UIInputViewController {
         waveFade.endPoint = CGPoint(x: 1, y: 0.5)
         meter.layer.mask = waveFade
         refreshTheme()
-        let indicators: [UIView] = [spinner, failureIcon]
-        for indicator in indicators {
-            indicator.isUserInteractionEnabled = false
-            indicator.translatesAutoresizingMaskIntoConstraints = false
-            dictateButton.addSubview(indicator)
-            NSLayoutConstraint.activate([indicator.centerXAnchor.constraint(equalTo: dictateButton.centerXAnchor),
-                                         indicator.centerYAnchor.constraint(equalTo: dictateButton.centerYAnchor)])
-        }
-        failureIcon.tintColor = .secondaryLabel
+        spinner.isUserInteractionEnabled = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        dictateButton.addSubview(spinner)
+        NSLayoutConstraint.activate([spinner.centerXAnchor.constraint(equalTo: dictateButton.centerXAnchor),
+                                     spinner.centerYAnchor.constraint(equalTo: dictateButton.centerYAnchor)])
         updateFeedback()
         dictateButton.layer.cornerRadius = Panel.voiceDiameter / 2
         dictateButton.layer.shadowColor = UIColor.black.cgColor
@@ -1241,7 +1277,6 @@ final class DemoKeyboardViewController: UIInputViewController {
     private func refreshTheme() {
         nextKeyboardButton.tintColor = .label
         deleteButton.tintColor = .label
-        failureIcon.tintColor = .secondaryLabel
         handwriting.setNeedsDisplay()
         wave.strokeColor = UIColor.secondaryLabel.resolvedColor(with: traitCollection).cgColor
         updateFeedback()
@@ -1274,14 +1309,33 @@ final class DemoKeyboardViewController: UIInputViewController {
 
     private func showFailure(_ message: String) {
         pendingSendDocument = nil
+        guard failureMessage != message else { return }
+        let shouldVibrate = !isDictationHoldActive || failureMessage == nil
+        failureClear?.cancel()
         failureMessage = message
+        if shouldVibrate { failureFeedback.notificationOccurred(.error) }
+        UIAccessibility.post(notification: .announcement, argument: message)
+        updateFeedback()
+        if !isDictationHoldActive { scheduleFailureClear(after: .seconds(2)) }
+    }
+
+    private func finishHoldFeedback() {
+        isDictationHoldActive = false
+        if failureMessage != nil { scheduleFailureClear(after: .seconds(1)) }
+    }
+
+    private func scheduleFailureClear(after delay: Duration) {
         failureClear?.cancel()
         failureClear = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled else { return }
-            self?.failureMessage = nil
-            self?.updateFeedback()
+            do { try await Task.sleep(for: delay) } catch { return }
+            self?.clearFailure()
         }
+    }
+
+    private func clearFailure() {
+        failureClear?.cancel()
+        failureClear = nil
+        failureMessage = nil
         updateFeedback()
     }
 
@@ -1296,7 +1350,7 @@ final class DemoKeyboardViewController: UIInputViewController {
         dictateButton.backgroundColor = waiting ? .systemRed : Panel.voiceColor
         spinner.color = .white
         if waiting { spinner.startAnimating() } else { spinner.stopAnimating() }
-        failureIcon.isHidden = recording != nil || waiting || failureMessage == nil
+        updateHint()
         if let recording {
             dictateButton.accessibilityValue = recording.capturedBytes > 0 ? "录音中，上滑取消" : "麦克风启动中"
         } else {
